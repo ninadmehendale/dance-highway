@@ -32,6 +32,8 @@ The screen works like a **mirror**: stand facing the TV, and your left is on the
 * **Warm-up: feet only.** Hands are added later. After that comes a **full body** part, then a **cool down**.
 * **Feet rule:** both feet on the ground **~70%** of the time, one foot lifted **~25%**, jumps **~5%**.
 * **Follows the music:** loud, fast parts get busier and soft parts get calmer. In very soft parts the hands rest.
+* **Choose your moves (checkboxes):** steps with both feet down, one foot at a time, jumps (few / some / lots), one-hand punches, both-hand punches. Untick **"Hands and feet at the same time"** and they take turns every 2 bars, with a "HANDS ONLY" / "FEET!" cue on screen.
+* **Speed:** *Auto* follows the song's energy. **0.5x** = a move every 2 beats, **1x** = a move on every beat, **2x** = two moves per beat. Every move lands exactly on the beat grid.
 * **Difficulty:** Easy, Medium or Hard. This changes how fast the routine builds up and how busy it gets.
 * **Timing:** every move lands on a detected beat. Bass (kick / dhol) is weighted more heavily so steps fall on the strong beats.
 
@@ -82,6 +84,7 @@ python DanceHighway.py
 ```bash
 python DanceHighway.py song.mp3 --difficulty Hard --height 1080 --fps 30
 python DanceHighway.py clip.mp4 --mode preview_full_body
+python DanceHighway.py song.mp3 --speed 1x --moves steps,jumps,hand_both --jumps Lots
 python DanceHighway.py --help
 ```
 

@@ -373,26 +373,58 @@ DIFFICULTY = {
     "Hard":   dict(warm=0.15, full=0.38, dens=0.75, max_hand_every=1),
 }
 STATE_SHARE = {"both": 0.70, "one": 0.25, "jump": 0.05}
+JUMP_SHARE = {"Few": 0.05, "Some": 0.12, "Lots": 0.25}
+SPEEDS = {"Auto": None, "0.5x": 2.0, "1x": 1.0, "2x": 0.5}      # beats between moves
+SPEED_LABELS = {"Auto (follows the song)": "Auto", "0.5x  - a move every 2 beats": "0.5x",
+                "1x  - a move on every beat": "1x", "2x  - two moves per beat": "2x"}
+DEFAULT_MOVES = dict(steps=True, one_foot=True, jumps=True, jump_amount="Few",
+                     hand_one=True, hand_both=True, mix=False, speed="Auto")
 BOTH_HANDS = [(0, 3), (1, 2), (0, 2), (1, 3)]
 PHASE_LABEL = {1: "WARM-UP  -  FEET ONLY", 2: "HANDS JOIN IN", 3: "FULL BODY!", 4: "COOL DOWN"}
 
 
-def build_chart(an, difficulty="Medium", lookahead=2.0, seed=7):
+def build_chart(an, difficulty="Medium", lookahead=2.0, seed=7, moves=None):
+    """moves: dict like DEFAULT_MOVES - which moves to use and the step speed."""
+    mv = dict(DEFAULT_MOVES)
+    mv.update(moves or {})
     cfg = DIFFICULTY[difficulty]
     rng = random.Random(seed)
     beats, energy, strength = an["beats"], an["energy"], an["strength"]
     duration = an["duration"]
     ib = float(np.median(np.diff(beats))) if len(beats) > 1 else 0.5
+    speed = mv["speed"] if mv["speed"] in SPEEDS else "Auto"
+    auto = speed == "Auto"
+    sub = 2 if speed == "2x" else 1                   # grid steps per beat
+
+    # beat grid (half-beats added for 2x) - every move lands exactly on this grid
+    G, Ge, Gs, Gon = [], [], [], []
+    for i in range(len(beats)):
+        G.append(beats[i]); Ge.append(energy[i]); Gs.append(strength[i]); Gon.append(True)
+        if sub == 2 and i + 1 < len(beats):
+            G.append((beats[i] + beats[i + 1]) / 2); Ge.append(energy[i]); Gs.append(0.5 * strength[i]); Gon.append(False)
+
     start = lookahead + 3 * max(ib, 0.45) + 1.5
     end = duration - 1.5
-    idxs = [i for i, b in enumerate(beats) if start <= b <= end]
+    idxs = [j for j, t in enumerate(G) if start <= t <= end]
     empty = dict(strips=[], jumps=[], hands=[], phases=[], first=None, tempo=an["tempo"], ib=ib,
-                 difficulty=difficulty, lookahead=lookahead, stats={})
+                 difficulty=difficulty, lookahead=lookahead, stats={}, moves=mv)
     if len(idxs) < 8:
         return empty
-    t0, t1 = beats[idxs[0]], beats[idxs[-1]]
+    t0, t1 = G[idxs[0]], G[idxs[-1]]
     span = max(t1 - t0, 1e-3)
-    down = max(range(4), key=lambda o: sum(strength[i] for i in idxs if (i - o) % 4 == 0))
+    bidx = [j for j in idxs if Gon[j]]
+    down = max(range(4), key=lambda o: sum(Gs[j] for j in bidx if (j // sub - o) % 4 == 0))
+
+    def rel(j):                                       # grid steps since the bar downbeat
+        return j - down * sub
+
+    feet_moves = mv["steps"] or mv["one_foot"] or mv["jumps"]
+    hands_on = mv["hand_one"] or mv["hand_both"]
+    shares = {"one": STATE_SHARE["one"] if mv["one_foot"] else 0.0,
+              "jump": JUMP_SHARE.get(mv["jump_amount"], 0.05) if mv["jumps"] else 0.0}
+    shares["both"] = max(0.3, 1.0 - shares["one"] - shares["jump"])
+    tot_sh = sum(shares.values())
+    shares = {k2: v / tot_sh for k2, v in shares.items()}
 
     strips, jumps, hands, phases = [], [], [], []
     feet = {"L": dict(lane=1, t0=None), "R": dict(lane=2, t0=None)}
@@ -410,7 +442,7 @@ def build_chart(an, difficulty="Medium", lookahead=2.0, seed=7):
     plant("R", t0, 2)
     counts = {"both": 0, "one": 0, "jump": 0}
     n_units, last_state, lift_foot, step_foot, hand_side = 0, None, "R", "L", "L"
-    last_phase = None
+    last_phase, last_block_kind = None, None
 
     def phase_of(p):
         if p < cfg["warm"]:
@@ -421,67 +453,107 @@ def build_chart(an, difficulty="Medium", lookahead=2.0, seed=7):
             return 4
         return 3
 
+    def add_hand(tj, phase, ej):
+        nonlocal hand_side
+        if mv["hand_one"] and mv["hand_both"]:
+            both = rng.random() < (0.0 if phase == 2 and auto else 0.15 + 0.45 * ej)
+        else:
+            both = mv["hand_both"]
+        if both:
+            a, b = rng.choice(BOTH_HANDS)
+            hands.append(dict(t=tj, side="L", lane=a))
+            hands.append(dict(t=tj, side="R", lane=b))
+        else:
+            lane = rng.choice((0, 1)) if hand_side == "L" else rng.choice((2, 3))
+            hands.append(dict(t=tj, side=hand_side, lane=lane))
+            hand_side = "R" if hand_side == "L" else "L"
+
     pos = 0
     while pos < len(idxs) - 1:
         i = idxs[pos]
-        ta, e = beats[i], energy[i]
+        ta, e = G[i], Ge[i]
         p = (ta - t0) / span
         phase = phase_of(p)
         if phase != last_phase:
             phases.append(dict(t=ta, phase=phase, label=PHASE_LABEL[phase]))
             last_phase = phase
 
-        # unit length (in beats) from song energy: fast/loud = short units, soft = long units
-        target = 0.95 if e < 0.3 else (0.55 if e < 0.65 else 0.32)
-        target *= cfg["dens"]
-        if phase == 1:
-            target *= 1.0 + 0.9 * (1 - p / cfg["warm"])     # very gentle start, builds up
-        if phase == 4:
-            target = max(target, 0.9)
-        k = 4
-        for c in (1, 2, 4):
-            if c * ib >= target * 0.8:
-                k = c
-                break
-        off = (i - down) % k
+        # which body part is active in this part of the song
+        hands_phase = hands_on and (phase in (2, 3) or (phase == 1 and not feet_moves))
+        if hands_phase and feet_moves and not mv["mix"]:
+            hand_block = int((ta - t0) / (8 * ib)) % 2 == 1      # take turns every 2 bars
+        else:
+            hand_block = hands_phase
+        feet_active = feet_moves and not (hand_block and not mv["mix"])
+        if hands_phase and feet_moves and not mv["mix"]:
+            kind = "hands" if hand_block else "feet"
+            if kind != last_block_kind:
+                phases.append(dict(t=ta, phase=0, cue=True,
+                                   label="HANDS ONLY - feet stay down" if kind == "hands" else "FEET!"))
+                last_block_kind = kind
+
+        # unit length in grid steps
+        if auto:
+            target = 0.95 if e < 0.3 else (0.55 if e < 0.65 else 0.32)
+            target *= cfg["dens"]
+            if phase == 1:
+                target *= 1.0 + 0.9 * (1 - p / cfg["warm"])     # very gentle start, builds up
+            if phase == 4:
+                target = max(target, 0.9)
+            k = 4
+            for c in (1, 2, 4):
+                if c * ib >= target * 0.8:
+                    k = c
+                    break
+        else:
+            k = max(1, int(round(SPEEDS[speed] * sub)))
+        off = rel(i) % k
         if off:
             k -= off                                        # re-align with the bar
         nxt = min(pos + k, len(idxs) - 1)
-        tb = beats[idxs[nxt]]
+        tb = G[idxs[nxt]]
         u = tb - ta
 
-        # choose the foot state so the totals stay close to 70 / 25 / 5 %
-        allowed = {
-            "both": True,
-            "one": u >= 0.3 and phase != 4,
-            "jump": (u >= 0.45 and last_state != "jump" and n_units >= 6 and phase != 4
-                     and (phase > 1 or p > 0.5 * cfg["warm"])),
-        }
-        best, state = -1e9, "both"
-        for s, share in STATE_SHARE.items():
-            if not allowed[s]:
-                continue
-            sc = share * (n_units + 1) - counts[s] + rng.uniform(0, 0.35)
-            if s == "jump" and share * (n_units + 1) - counts[s] < 0.5:
-                sc -= 5
-            if sc > best:
-                best, state = sc, s
-        if state == "one":
-            cand = [f for f in (lift_foot, "L" if lift_foot == "R" else "R")
-                    if feet[f]["t0"] is not None and feet[f]["t0"] < ta - 0.05]
-            if not cand:
-                state = "both"
-        if state == "jump":
-            if not all(feet[f]["t0"] is not None and feet[f]["t0"] < ta - 0.05 for f in "LR"):
-                state = "both"
+        state = "both"
+        if feet_active:
+            can_extend = G[idxs[-1]] - ta >= 0.45
+            allowed = {
+                "both": True,
+                "one": shares["one"] > 0 and u >= 0.2 and phase != 4,
+                "jump": (shares["jump"] > 0 and can_extend and last_state != "jump" and n_units >= 4
+                         and phase != 4 and (phase > 1 or p > 0.5 * cfg["warm"] or not auto)),
+            }
+            best = -1e9
+            for s, share in shares.items():
+                if not allowed[s]:
+                    continue
+                sc = share * (n_units + 1) - counts[s] + rng.uniform(0, 0.35)
+                if s == "jump" and share * (n_units + 1) - counts[s] < 0.5:
+                    sc -= 5
+                if sc > best:
+                    best, state = sc, s
+            if state == "one":
+                cand = [f for f in (lift_foot, "L" if lift_foot == "R" else "R")
+                        if feet[f]["t0"] is not None and feet[f]["t0"] < ta - 0.05]
+                if not cand:
+                    state = "both"
+            if state == "jump":
+                if not all(feet[f]["t0"] is not None and feet[f]["t0"] < ta - 0.05 for f in "LR"):
+                    state = "both"
+                else:
+                    while tb - ta < 0.45 and nxt < len(idxs) - 1:   # a jump needs time in the air
+                        nxt += 1
+                        tb = G[idxs[nxt]]
+                    u = tb - ta
 
         if state == "both":
-            # keep both feet down; often re-plant or move one foot on the beat (a step)
-            if rng.random() < 0.35 + 0.45 * e:
+            # keep both feet down; with "steps" on, move or re-plant one foot on the beat
+            step_p = (1.0 if not auto else 0.35 + 0.45 * e) if (feet_active and mv["steps"]) else 0.0
+            if rng.random() < step_p:
                 g = min(0.14, 0.3 * u)
                 for f in (step_foot, "L" if step_foot == "R" else "R"):
                     s = feet[f]
-                    if s["t0"] is not None and ta - g - s["t0"] > 0.12:
+                    if s["t0"] is not None and ta - g - s["t0"] > 0.1:
                         pair = (0, 1) if f == "L" else (2, 3)
                         lane = [l for l in pair if l != s["lane"]][0] if rng.random() < 0.6 else s["lane"]
                         close(f, ta - g)
@@ -502,44 +574,43 @@ def build_chart(an, difficulty="Medium", lookahead=2.0, seed=7):
             jumps.append(dict(t=(ta + tb) / 2 + 0.05 * u, ta=ta, tb=tb))
             plant("L", tb, a)
             plant("R", tb, b)
-        counts[state] += 1
-        n_units += 1
-        last_state = state
+        if feet_active:
+            counts[state] += 1
+            n_units += 1
+            last_state = state
 
-        # hands (after the warm-up), one decision per beat inside this unit
-        if phase in (2, 3) and state != "jump":
-            for q in range(pos, nxt):
-                j = idxs[q]
-                ej, sj, rel = energy[j], strength[j], j - down
-                if phase == 2:
-                    hk, prob_both = (4 if ej < 0.6 else 2), 0.0
-                else:
-                    hk = 4 if ej < 0.3 else (2 if ej < 0.7 else 1)
-                    prob_both = 0.15 + 0.45 * ej
-                    if ej < 0.22:
-                        hk = 0
-                if hk:
-                    hk = max(hk, cfg["max_hand_every"])
-                if hk and rel % hk == 0 and (hk > 1 or sj > 0.5):
-                    tj = beats[j]
-                    if rng.random() < prob_both:
-                        a, b = rng.choice(BOTH_HANDS)
-                        hands.append(dict(t=tj, side="L", lane=a))
-                        hands.append(dict(t=tj, side="R", lane=b))
+        # hands
+        if hand_block and state != "jump":
+            if not auto:
+                add_hand(ta, phase, e)                       # one punch per move slot, on the grid
+            else:
+                for q in range(pos, nxt):
+                    j = idxs[q]
+                    if not Gon[j]:
+                        continue
+                    ej, sj, rb = Ge[j], Gs[j], rel(j) // sub
+                    if not mv["mix"] and feet_moves:          # hands-only section: a bit busier
+                        hk = 2 if ej < 0.5 else 1
+                    elif phase == 2:
+                        hk = 4 if ej < 0.6 else 2
                     else:
-                        lane = rng.choice((0, 1)) if hand_side == "L" else rng.choice((2, 3))
-                        hands.append(dict(t=tj, side=hand_side, lane=lane))
-                        hand_side = "R" if hand_side == "L" else "L"
+                        hk = 4 if ej < 0.3 else (2 if ej < 0.7 else 1)
+                        if ej < 0.22 and feet_moves:
+                            hk = 0
+                    if hk:
+                        hk = max(hk, cfg["max_hand_every"])
+                    if hk and rb % hk == 0 and (hk > 1 or sj > 0.5):
+                        add_hand(G[j], phase, ej)
         pos = nxt
 
-    close("L", beats[idxs[-1]])
-    close("R", beats[idxs[-1]])
+    close("L", G[idxs[-1]])
+    close("R", G[idxs[-1]])
     tot = max(1, n_units)
     stats = {k2: round(100 * v / tot, 1) for k2, v in counts.items()}
     strips.sort(key=lambda s: s["t0"])
     hands.sort(key=lambda h: h["t"])
     return dict(strips=strips, jumps=jumps, hands=hands, phases=phases, first=t0,
-                tempo=an["tempo"], ib=ib, difficulty=difficulty, lookahead=lookahead, stats=stats)
+                tempo=an["tempo"], ib=ib, difficulty=difficulty, lookahead=lookahead, stats=stats, moves=mv)
 
 
 # ======================================================================================
@@ -945,6 +1016,13 @@ class Renderer:
                 self.text(img, "GET READY!", (self.cx, 0.5 * H), 1.8, (255, 230, 255), 3)
                 self.text(img, "Stand on the two middle pads", (self.cx, 0.58 * H), 1.0, (255, 255, 160), 2)
         for ph in self.chart["phases"]:
+            if ph.get("cue"):                       # short cue when hands and feet take turns
+                dt = t - (ph["t"] - 1.6)
+                if 0 <= dt < 2.1:
+                    a = min(1, dt / 0.2, (2.1 - dt) / 0.4)
+                    col = (255, 200, 120) if ph["label"].startswith("HANDS") else (120, 255, 160)
+                    self.text(img, ph["label"], (self.cx, 0.11 * H), 1.3, self.shade(col, a), 3)
+                continue
             dt = t - (ph["t"] - 2.5)
             if 0 <= dt < 3.5:
                 a = min(1, dt / 0.3, (3.5 - dt) / 0.5)
@@ -969,7 +1047,7 @@ class Renderer:
 # 5. JOB
 # ======================================================================================
 def make_video(src, out_dir, difficulty="Medium", height=1080, fps=30, lookahead=2.0,
-               pip=True, mode="full", progress=None, log=print, stop_flag=None, ffmpeg=None):
+               pip=True, mode="full", progress=None, log=print, stop_flag=None, ffmpeg=None, moves=None):
     """mode: 'full' | 'preview_start' | 'preview_full_body'  (previews are 30 s)"""
     progress = progress or (lambda f, s: None)
     ff = ffmpeg or find_ffmpeg(log)
@@ -988,7 +1066,11 @@ def make_video(src, out_dir, difficulty="Medium", height=1080, fps=30, lookahead
     progress(0.03, "Finding the beats")
     an = analyse(wav, log)
     log(f"  duration {an['duration']:.1f} s, tempo {an['tempo']:.0f} BPM, {len(an['beats'])} beats")
-    chart = build_chart(an, difficulty, lookahead)
+    chart = build_chart(an, difficulty, lookahead, moves=moves)
+    mv = chart["moves"]
+    used = [n for k2, n in (("steps", "steps"), ("one_foot", "one-foot"), ("jumps", f"jumps({mv['jump_amount']})"),
+                            ("hand_one", "one-hand"), ("hand_both", "both-hands")) if mv[k2]]
+    log(f"  moves: {', '.join(used) or 'none'} | speed {mv['speed']} | hands+feet together: {'yes' if mv['mix'] else 'no'}")
     st = chart["stats"]
     log(f"  feet: both down {st.get('both', 0)}%, one foot {st.get('one', 0)}%, jumps {st.get('jump', 0)}%"
         f"  |  {len(chart['hands'])} punches")
@@ -1009,9 +1091,10 @@ def make_video(src, out_dir, difficulty="Medium", height=1080, fps=30, lookahead
         suffix = "_preview"
     n_frames = int(math.floor((t_end - t_start) * fps + 1e-6))
 
-    out = os.path.join(out_dir, f"{base}_dance_{difficulty.lower()}{suffix}.mp4")
+    tag = difficulty.lower() + ("" if chart["moves"]["speed"] == "Auto" else "_" + chart["moves"]["speed"])
+    out = os.path.join(out_dir, f"{base}_dance_{tag}{suffix}.mp4")
     try:
-        with open(os.path.join(out_dir, f"{base}_dance_{difficulty.lower()}_chart.json"), "w") as fj:
+        with open(os.path.join(out_dir, f"{base}_dance_{tag}_chart.json"), "w") as fj:
             json.dump(dict(source=os.path.basename(src), duration=an["duration"], chart=chart), fj, indent=1)
     except Exception:
         pass
@@ -1436,7 +1519,7 @@ def run_gui():
     from tkinter import ttk, messagebox
     root = tk.Tk()
     root.title(APP_NAME + " - checking packages")
-    root.geometry("780x620")
+    root.geometry("820x760")
     setup_frm = ttk.Frame(root, padding=12)
     setup_frm.pack(fill="both", expand=True)
     ttk.Label(setup_frm, text="Checking / installing the packages Dance Highway needs ...",
@@ -1546,8 +1629,48 @@ def build_main(root, status):
               command=lambda v: look_lbl.config(text=f"{float(v):.1f} s  (bigger = slower, more time to react)")
               ).grid(row=4, column=1, sticky="ew", **pad)
     look_lbl.grid(row=4, column=2, columnspan=2, sticky="w", **pad)
-    ttk.Checkbutton(frm, text="Show original video picture-in-picture (MP4 input)", variable=pip_var
-                    ).grid(row=5, column=1, columnspan=3, sticky="w", **pad)
+    # ---- which moves to use + step speed (remembered between runs)
+    settings_file = os.path.join(os.path.expanduser("~"), ".dance_highway_settings.json")
+    try:
+        with open(settings_file) as fset:
+            saved = json.load(fset).get("moves", {})
+    except Exception:
+        saved = {}
+    mvd = dict(DEFAULT_MOVES)
+    mvd.update({k2: v for k2, v in saved.items() if k2 in DEFAULT_MOVES})
+    mv_vars = {k2: tk.BooleanVar(value=bool(mvd[k2])) for k2 in ("steps", "one_foot", "jumps", "hand_one", "hand_both", "mix")}
+    jump_var = tk.StringVar(value=mvd["jump_amount"] if mvd["jump_amount"] in JUMP_SHARE else "Few")
+    speed_label = {v: k2 for k2, v in SPEED_LABELS.items()}
+    speed_var = tk.StringVar(value=speed_label.get(mvd["speed"], "Auto (follows the song)"))
+    mf = ttk.LabelFrame(frm, text=" Moves in the routine ", padding=6)
+    mf.grid(row=5, column=0, columnspan=5, sticky="ew", **pad)
+    ttk.Label(mf, text="Feet:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="Steps (both feet on the ground)", variable=mv_vars["steps"]).grid(row=0, column=1, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="One foot at a time (lift)", variable=mv_vars["one_foot"]).grid(row=0, column=2, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="Jumps", variable=mv_vars["jumps"]).grid(row=0, column=3, sticky="w", padx=4)
+    ttk.Combobox(mf, textvariable=jump_var, values=list(JUMP_SHARE), state="readonly", width=6).grid(row=0, column=4, sticky="w")
+    ttk.Label(mf, text="Hands:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="One hand punches", variable=mv_vars["hand_one"]).grid(row=1, column=1, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="Both hands punches", variable=mv_vars["hand_both"]).grid(row=1, column=2, sticky="w", padx=4)
+    ttk.Checkbutton(mf, text="Hands and feet at the same time", variable=mv_vars["mix"]).grid(row=1, column=3, columnspan=2, sticky="w", padx=4)
+    ttk.Label(mf, text="Speed:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", padx=4)
+    ttk.Combobox(mf, textvariable=speed_var, values=list(SPEED_LABELS), state="readonly", width=30
+                 ).grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=2)
+    ttk.Checkbutton(mf, text="Show original video picture-in-picture (MP4 input)", variable=pip_var
+                    ).grid(row=2, column=3, columnspan=2, sticky="w", padx=4)
+    ttk.Label(mf, text="(Unticked 'same time' = hands and feet take turns every 2 bars.)",
+              foreground="#666").grid(row=3, column=1, columnspan=4, sticky="w", padx=4)
+
+    def current_moves():
+        m = {k2: v.get() for k2, v in mv_vars.items()}
+        m["jump_amount"] = jump_var.get()
+        m["speed"] = SPEED_LABELS.get(speed_var.get(), "Auto")
+        try:
+            with open(settings_file, "w") as fset:
+                json.dump({"moves": m}, fset)
+        except Exception:
+            pass
+        return m
     pbar = ttk.Progressbar(frm, maximum=1000)
     pbar.grid(row=6, column=0, columnspan=5, sticky="ew", **pad)
     ttk.Label(frm, textvariable=st_var).grid(row=7, column=0, columnspan=5, sticky="w", **pad)
@@ -1761,7 +1884,8 @@ def build_main(root, status):
                 "Preview 30 s (full-body part)": "preview_full_body"}[mode_var.get()]
         opts = dict(out_dir=out_var.get(), difficulty=diff_var.get(),
                     height=1080 if res_var.get() == "1080p" else 720, fps=int(fps_var.get()),
-                    lookahead=round(look_var.get(), 2), pip=pip_var.get(), mode=mode, ffmpeg=ff_holder["ff"])
+                    lookahead=round(look_var.get(), 2), pip=pip_var.get(), mode=mode, ffmpeg=ff_holder["ff"],
+                    moves=current_moves())
         stop_flag.clear()
         gen_btn.config(state="disabled")
         stop_btn.config(state="normal")
@@ -1803,13 +1927,20 @@ def run_cli(argv):
     ap.add_argument("--look", type=float, default=2.0)
     ap.add_argument("--no-pip", action="store_true")
     ap.add_argument("--mode", default="full", choices=["full", "preview_start", "preview_full_body"])
+    ap.add_argument("--speed", default="Auto", choices=list(SPEEDS))
+    ap.add_argument("--moves", default="steps,one_foot,jumps,hand_one,hand_both",
+                    help="comma list from: steps,one_foot,jumps,hand_one,hand_both,mix")
+    ap.add_argument("--jumps", default="Few", choices=list(JUMP_SHARE))
     a = ap.parse_args(argv)
+    chosen = {m.strip() for m in a.moves.split(",") if m.strip()}
+    moves = {k2: (k2 in chosen) for k2 in ("steps", "one_foot", "jumps", "hand_one", "hand_both", "mix")}
+    moves.update(jump_amount=a.jumps, speed=a.speed)
     run_setup(print)
     _refresh_paths()
     global np
     import numpy as np            # noqa: F811
     for s in a.songs:
-        make_video(s, a.out, a.difficulty, a.height, a.fps, a.look, not a.no_pip, a.mode,
+        make_video(s, a.out, a.difficulty, a.height, a.fps, a.look, not a.no_pip, a.mode, moves=moves,
                    progress=lambda f, m: print(f"\r{f * 100:5.1f}%  {m:60s}", end="", flush=True))
         print()
 
