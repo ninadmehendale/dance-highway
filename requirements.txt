@@ -1,0 +1,4 @@
+numpy
+opencv-python
+imageio-ffmpeg
+librosa  # optional: a built-in beat finder is used if it cannot be installed

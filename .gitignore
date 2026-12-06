@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.mp4
+*.mp3
+*_chart.json
+.venv/
