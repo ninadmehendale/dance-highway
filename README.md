@@ -45,6 +45,7 @@ The screen works like a **mirror**: stand facing the TV, and your left is on the
 * 30-second preview renders, to check a song quickly.
 * Queue several songs and render them one after another.
 * Saves a `_chart.json` file with every step, punch and jump.
+* **Send to TV**: plays the video on your smart TV over Wi-Fi with one click (see below).
 
 ## Installation (Windows, beginner friendly)
 
@@ -84,6 +85,18 @@ python DanceHighway.py clip.mp4 --mode preview_full_body
 python DanceHighway.py --help
 ```
 
+## Send to TV 📺
+
+Click **Send to TV...** in the main window.
+
+1. **Find my TV**: searches your Wi-Fi for smart TVs (DLNA / UPnP media renderers). This starts automatically when the window opens.
+2. **Play on TV** (Method 1, Wi-Fi cast, no setup on the TV): the PC shares the video on your home network and tells the TV to play it. Many TVs are fussy about how a video is described, so it tries several formats until the TV accepts one. **Pause / Resume / Stop** control the TV from the PC. Keep the window open while the TV plays.
+3. **Copy to TV & play** (Method 2, for Android TVs): if the TV refuses the cast, turn on **Developer options → USB/ADB debugging** on the TV and enter its IP address. The app copies the video to the TV over Wi-Fi (ADB) and opens it there. The video is also kept on the TV in `Movies/DanceHighway.mp4`.
+
+The first time, if Windows Firewall asks about Python, allow it on **Private networks**, and make sure your Wi-Fi is set to *Private* in Windows.
+
+Tested on a Sansui (Skyworth) 4K TV: Method 1 worked first time.
+
 ## How it works
 
 1. **Audio**: FFmpeg extracts mono 22 kHz audio from the song.
@@ -91,10 +104,12 @@ python DanceHighway.py --help
 3. **Choreography**: the song is split into units of 1, 2 or 4 beats, depending on its energy. Each unit is given a foot state (both feet down / one foot / jump) so the overall split stays at 70/25/5. Hand punches are added after the warm-up.
 4. **Rendering**: a pinhole-camera 3D scene (corridor, highway, strips, cubes, jump boxes, particle bursts, glow) is drawn with OpenCV, frame by frame. Frames are streamed into FFmpeg, which encodes the video with the original audio (and the picture-in-picture video for MP4s).
 
+5. **Send to TV**: SSDP discovery, a small HTTP server with Range and DLNA headers, and UPnP AVTransport SOAP commands (SetAVTransportURI / Play / Pause / Stop), with fallback descriptions of the file. The optional ADB method uses `adb-shell`, installed on demand.
+
 ## Project structure
 
 ```
-DanceHighway.py     single-file app (setup, analysis, choreography, renderer, GUI, CLI)
+DanceHighway.py     single-file app (setup, analysis, choreography, renderer, Send to TV, GUI, CLI)
 requirements.txt    Python packages
 docs/               screenshots
 ```

@@ -12,6 +12,9 @@ Turns any MP3 / MP4 song into a full-screen dance video for a big TV, in the sty
   HANDS  cyan / magenta cubes with a fist fly towards you: punch them when they arrive.
          Hands only join after the feet-only warm-up.
 
+SEND TO TV: the 'Send to TV...' button casts the video over Wi-Fi (DLNA), or - with developer
+mode + ADB debugging on an Android TV - copies it to the TV and plays it there.
+
 FIRST RUN: just press Run (F5 in Thonny). Missing packages are installed automatically.
 If a package cannot be installed, the program uses a built-in replacement where it can.
 """
@@ -1063,6 +1066,367 @@ def make_video(src, out_dir, difficulty="Medium", height=1080, fps=30, lookahead
 
 
 # ======================================================================================
+# 5b. SEND TO TV
+#     Method 1: Wi-Fi cast (DLNA / UPnP AVTransport) - TV plays the file from this PC
+#     Method 2: Developer mode (ADB over Wi-Fi) - copy the file to the TV, then play it
+# ======================================================================================
+import re
+import socket
+import urllib.request
+import urllib.parse
+import urllib.error
+import http.server
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
+
+SSDP_ADDR = ("239.255.255.250", 1900)
+AVT = "urn:schemas-upnp-org:service:AVTransport:1"
+DLNA_FLAGS = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+# Different ways of describing the same MP4. Fussy TVs (e.g. Skyworth / Sansui) accept some, refuse others.
+CAST_FORMATS = [
+    ("DLNA H.264 HD profile", "DLNA.ORG_PN=AVC_MP4_HP_HD_AAC;" + DLNA_FLAGS, True),
+    ("generic MP4", "*", True),
+    ("plain link, no description", "*", False),
+    ("DLNA H.264 main profile", "DLNA.ORG_PN=AVC_MP4_MP_HD_AAC;" + DLNA_FLAGS, True),
+]
+ADB_KEY = os.path.join(os.path.expanduser("~"), ".dance_highway_adbkey")
+
+
+def _local_ipv4s():
+    ips = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ips.add(s.getsockname()[0])
+        s.close()
+    except Exception:
+        pass
+    return [ip for ip in ips if not ip.startswith("127.")] or ["0.0.0.0"]
+
+
+def _ip_towards(host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, 9))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def _strip_ns(root):
+    for el in root.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.split("}", 1)[1]
+    return root
+
+
+def parse_renderer(location):
+    with urllib.request.urlopen(location, timeout=4) as r:
+        root = _strip_ns(ET.fromstring(r.read()))
+    base = (root.findtext("URLBase") or location).strip()
+    dev = root.find(".//device")
+    if dev is None:
+        return None
+    name = (dev.findtext("friendlyName") or "TV").strip()
+    control = None
+    for svc in root.iter("service"):
+        st = svc.findtext("serviceType") or ""
+        if "AVTransport" in st:
+            control = urllib.parse.urljoin(base, (svc.findtext("controlURL") or "").strip())
+    if not control:
+        return None
+    return dict(name=name, maker=(dev.findtext("manufacturer") or "").strip(),
+                model=(dev.findtext("modelName") or "").strip(),
+                host=urllib.parse.urlparse(location).hostname, location=location, control=control)
+
+
+def discover_tvs(timeout=4.0):
+    """Find DLNA/UPnP renderers (TVs) on the local network."""
+    locations = set()
+    socks = []
+    for ip in _local_ipv4s():
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            if ip != "0.0.0.0":
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+            s.bind((ip if ip != "0.0.0.0" else "", 0))
+            s.setblocking(False)
+            socks.append(s)
+        except Exception:
+            pass
+    for st in (AVT, "urn:schemas-upnp-org:device:MediaRenderer:1"):
+        msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n"
+               f"MX: 2\r\nST: {st}\r\n\r\n").encode()
+        for s in socks:
+            for _ in range(2):
+                try:
+                    s.sendto(msg, SSDP_ADDR)
+                except Exception:
+                    pass
+    end = time.time() + timeout
+    while time.time() < end:
+        got = False
+        for s in socks:
+            try:
+                data, _ = s.recvfrom(65507)
+                got = True
+            except (BlockingIOError, socket.timeout, OSError):
+                continue
+            for line in data.decode(errors="ignore").split("\r\n"):
+                if line.lower().startswith("location:"):
+                    locations.add(line.split(":", 1)[1].strip())
+        if not got:
+            time.sleep(0.05)
+    for s in socks:
+        s.close()
+    tvs, seen = [], set()
+    for loc in sorted(locations):
+        try:
+            d = parse_renderer(loc)
+        except Exception:
+            d = None
+        if d and d["control"] not in seen:
+            seen.add(d["control"])
+            tvs.append(d)
+    return tvs
+
+
+def soap(control, action, args, service=AVT, timeout=8):
+    body = "".join(f"<{k}>{xml_escape(str(v))}</{k}>" for k, v in args)
+    env = ('<?xml version="1.0" encoding="utf-8"?>'
+           '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+           's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+           f'<u:{action} xmlns:u="{service}">{body}</u:{action}></s:Body></s:Envelope>')
+    req = urllib.request.Request(control, data=env.encode("utf-8"), method="POST", headers={
+        "Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{service}#{action}"'})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        txt = e.read().decode("utf-8", "ignore")
+        code = re.search(r"<errorCode>(.*?)</", txt)
+        desc = re.search(r"<errorDescription>(.*?)</", txt)
+        raise RuntimeError(f"TV refused {action} (error {code.group(1) if code else e.code}"
+                           f"{': ' + desc.group(1) if desc else ''})")
+
+
+class _MediaHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "DanceHighway/2"
+
+    def log_message(self, *a):
+        pass
+
+    def _prep(self):
+        if not self.path.split("?")[0].endswith("/video.mp4"):
+            self.send_error(404)
+            return None
+        size = os.path.getsize(self.server.media_path)
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            a, _, b = rng[6:].split(",")[0].strip().partition("-")
+            try:
+                if a == "":
+                    start = max(0, size - int(b))
+                else:
+                    start = int(a)
+                    end = min(int(b), size - 1) if b else size - 1
+                code = 206
+            except ValueError:
+                pass
+            if start >= size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+        self.send_response(code)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", self.server.features)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        return start, end
+
+    def do_HEAD(self):
+        self._prep()
+
+    def do_GET(self):
+        r = self._prep()
+        if r is None:
+            return
+        self.server.hits += 1
+        start, end = r
+        try:
+            with open(self.server.media_path, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(262144, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (ConnectionError, BrokenPipeError, OSError):
+            pass
+
+
+class TVCaster:
+    """Shares one video file on the Wi-Fi and tells a DLNA TV to play it."""
+
+    def __init__(self):
+        self.server, self.tv = None, None
+
+    def _serve(self, path, features):
+        if self.server is None:
+            for port in list(range(8765, 8776)) + [0]:
+                try:
+                    srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), _MediaHandler)
+                    break
+                except OSError:
+                    srv = None
+            if srv is None:
+                raise RuntimeError("Could not open a network port to share the video.")
+            srv.daemon_threads = True
+            srv.hits = 0
+            self.server = srv
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.server.media_path = path
+        self.server.features = features
+
+    def url_for(self, host):
+        return f"http://{_ip_towards(host)}:{self.server.server_address[1]}/video.mp4"
+
+    def state(self):
+        try:
+            txt = soap(self.tv["control"], "GetTransportInfo", [("InstanceID", 0)], timeout=4)
+            m = re.search(r"<CurrentTransportState>(.*?)</", txt)
+            return m.group(1) if m else "?"
+        except Exception as e:
+            return f"ERROR ({e})"
+
+    def cast(self, tv, path, title, log):
+        self.tv = tv
+        size = os.path.getsize(path)
+        for name, features, with_meta in CAST_FORMATS:
+            self._serve(path, features)
+            url = self.url_for(tv["host"])
+            proto = f"http-get:*:video/mp4:{features}"
+            meta = ""
+            if with_meta:
+                meta = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+                        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+                        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+                        f'<item id="dancehighway" parentID="0" restricted="1"><dc:title>{xml_escape(title)}</dc:title>'
+                        '<upnp:class>object.item.videoItem</upnp:class>'
+                        f'<res protocolInfo="{proto}" size="{size}">{xml_escape(url)}</res></item></DIDL-Lite>')
+            log(f"Trying format: {name} ...")
+            try:
+                soap(tv["control"], "Stop", [("InstanceID", 0)], timeout=4)
+            except Exception:
+                pass
+            hits0 = self.server.hits
+            try:
+                soap(tv["control"], "SetAVTransportURI",
+                     [("InstanceID", 0), ("CurrentURI", url), ("CurrentURIMetaData", meta)])
+                time.sleep(1.0)
+                soap(tv["control"], "Play", [("InstanceID", 0), ("Speed", "1")])
+            except Exception as e:
+                log(f"  {e}")
+                continue
+            st, t0 = "?", time.time()
+            while time.time() - t0 < 12:
+                st = self.state()
+                if st == "PLAYING" and self.server.hits > hits0:
+                    log(f"  The TV is playing the video ({name}).")
+                    return True
+                if st in ("STOPPED", "NO_MEDIA_PRESENT") and time.time() - t0 > 5:
+                    break
+                time.sleep(0.8)
+            if self.server.hits > hits0 and st in ("PLAYING", "TRANSITIONING"):
+                log(f"  The TV is loading the video ({name}).")
+                return True
+            log(f"  Not accepted (TV state: {st}, file requests: {self.server.hits - hits0}).")
+        return False
+
+    def control(self, action, log):
+        if not self.tv:
+            log("Nothing is playing yet.")
+            return
+        args = [("InstanceID", 0)] + ([("Speed", "1")] if action == "Play" else [])
+        try:
+            soap(self.tv["control"], action, args)
+            log(f"{action} sent to the TV.")
+        except Exception as e:
+            log(str(e))
+
+    def close(self):
+        if self.server:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None
+
+
+def adb_copy_and_play(host, path, log, progress, caster=None):
+    """Developer-mode method: ADB over Wi-Fi (TV port 5555). Copies the video, then opens it."""
+    try:
+        import adb_shell  # noqa: F401
+    except Exception:
+        log("Installing the adb-shell package (one time only) ...")
+        if not _install("adb_shell", ["adb-shell"], log):
+            raise RuntimeError("Could not install adb-shell. Use the Wi-Fi cast or a pen drive instead.")
+        _refresh_paths()
+    from adb_shell.adb_device import AdbDeviceTcp
+    from adb_shell.auth.keygen import keygen
+    from adb_shell.auth.sign_pythonrsa import PythonRSASigner
+    if not os.path.exists(ADB_KEY):
+        keygen(ADB_KEY)
+    with open(ADB_KEY) as f:
+        priv = f.read()
+    with open(ADB_KEY + ".pub") as f:
+        pub = f.read()
+    dev = AdbDeviceTcp(host.strip(), 5555, default_transport_timeout_s=20.0)
+    log(f"Connecting to the TV at {host} ...")
+    log(">> Look at the TV: if it asks 'Allow debugging?', tick 'Always allow' and press OK.")
+    try:
+        dev.connect(rsa_keys=[PythonRSASigner(pub, priv)], auth_timeout_s=60)
+    except Exception as e:
+        raise RuntimeError(f"Could not connect ({e}). Check that developer options and "
+                           "'Network / ADB debugging' are ON on the TV, and the IP address is right.")
+    model = (dev.shell("getprop ro.product.model") or "").strip()
+    log(f"Connected to {model or 'the TV'}.")
+    remote = "/sdcard/Movies/DanceHighway.mp4"
+    dev.shell("mkdir -p /sdcard/Movies")
+    log("Copying the video to the TV (takes 1-3 minutes on Wi-Fi) ...")
+    dev.push(path, remote, progress_callback=lambda _p, done, total: progress(done / max(total, 1)),
+             read_timeout_s=60)
+    dev.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{remote}")
+    out = dev.shell(f'am start -a android.intent.action.VIEW -d "file://{remote}" -t video/mp4') or ""
+    if "Error" in out and caster is not None:
+        log("The TV did not open the copied file directly - streaming it instead ...")
+        caster._serve(path, "*")
+        out = dev.shell(f'am start -a android.intent.action.VIEW -d "{caster.url_for(host)}" -t video/mp4') or ""
+    log(out.strip() or "Play command sent.")
+    log("Done. The video is also saved on the TV in Movies > DanceHighway.mp4")
+    dev.close()
+
+
+# ======================================================================================
 # 6. WINDOWS
 # ======================================================================================
 def run_gui():
@@ -1205,12 +1569,169 @@ def build_main(root, status):
                 subprocess.Popen(["xdg-open", p])
 
     ttk.Button(btns, text="Play last video", command=lambda: open_path(last_out["path"])).pack(side="left", padx=4)
+    ttk.Button(btns, text="Send to TV...", command=lambda: open_tv_window()).pack(side="left", padx=4)
     ttk.Button(btns, text="Open output folder", command=lambda: open_path(out_var.get())).pack(side="left", padx=4)
     stop_btn.pack(side="left", padx=4)
     gen_btn.pack(side="left", padx=4)
     frm.columnconfigure(1, weight=1)
     frm.columnconfigure(3, weight=1)
     frm.rowconfigure(8, weight=1)
+
+    # ---------------- Send to TV window (one window, created once, then hidden/shown) ----
+    tvw = {}
+
+    def newest_video():
+        p = last_out["path"]
+        if p and os.path.exists(p):
+            return p
+        try:
+            d = out_var.get()
+            vids = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".mp4")]
+            return max(vids, key=os.path.getmtime) if vids else ""
+        except Exception:
+            return ""
+
+    def open_tv_window():
+        if tvw.get("win") is not None:
+            if not tvw["video"].get():
+                tvw["video"].set(newest_video())
+            tvw["win"].deiconify()
+            tvw["win"].lift()
+            return
+        win = tk.Toplevel(root)
+        win.title("Send to TV")
+        win.geometry("720x600")
+        q2, caster, tvs = queue.Queue(), TVCaster(), []
+        busy = {"on": False}
+        video = tk.StringVar(value=newest_video())
+        ipv = tk.StringVar(value="")
+        f = ttk.Frame(win, padding=10)
+        f.pack(fill="both", expand=True)
+        p2 = dict(padx=6, pady=4)
+        ttk.Label(f, text="Video:").grid(row=0, column=0, sticky="w", **p2)
+        ttk.Entry(f, textvariable=video).grid(row=0, column=1, columnspan=3, sticky="ew", **p2)
+        ttk.Button(f, text="Browse...", command=lambda: video.set(filedialog.askopenfilename(
+            filetypes=[("MP4 video", "*.mp4")], initialdir=out_var.get()) or video.get())).grid(row=0, column=4, **p2)
+
+        ttk.Label(f, text="Method 1 - Wi-Fi cast (no setup on the TV)", font=("Segoe UI", 10, "bold")
+                  ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(10, 2))
+        tvlist = tk.Listbox(f, height=4, exportselection=False)
+        tvlist.grid(row=2, column=0, columnspan=4, sticky="ew", **p2)
+        find_btn = ttk.Button(f, text="Find my TV")
+        find_btn.grid(row=2, column=4, sticky="n", **p2)
+        row3 = ttk.Frame(f)
+        row3.grid(row=3, column=0, columnspan=5, sticky="w", **p2)
+        cast_btn = ttk.Button(row3, text="Play on TV")
+        cast_btn.pack(side="left", padx=3)
+        for label, act in (("Pause", "Pause"), ("Resume", "Play"), ("Stop", "Stop")):
+            ttk.Button(row3, text=label, command=lambda a=act: run_bg(lambda: caster.control(a, lg))).pack(side="left", padx=3)
+
+        ttk.Label(f, text="Method 2 - Developer mode (Android TV: copy to TV, then play)",
+                  font=("Segoe UI", 10, "bold")).grid(row=4, column=0, columnspan=5, sticky="w", pady=(12, 2))
+        ttk.Label(f, text="TV IP address:").grid(row=5, column=0, sticky="w", **p2)
+        ttk.Entry(f, textvariable=ipv, width=18).grid(row=5, column=1, sticky="w", **p2)
+        adb_btn = ttk.Button(f, text="Copy to TV && play")
+        adb_btn.grid(row=5, column=2, sticky="w", **p2)
+        pb = ttk.Progressbar(f, maximum=1000)
+        pb.grid(row=6, column=0, columnspan=5, sticky="ew", **p2)
+        box = tk.Text(f, height=14, bg="#14101c", fg="#e6dcff", wrap="word")
+        box.grid(row=7, column=0, columnspan=5, sticky="nsew", **p2)
+        f.columnconfigure(1, weight=1)
+        f.rowconfigure(7, weight=1)
+        box.insert("end", "1) Switch the TV on.  2) Click 'Find my TV'.  3) Pick it and click 'Play on TV'.\n"
+                          "If Windows Firewall asks about Python, tick Private networks and click Allow.\n"
+                          "If the TV refuses every format, use Method 2 (developer mode + USB/ADB debugging ON).\n")
+
+        def lg(msg):                         # safe from any thread
+            q2.put(("log", msg))
+
+        def run_bg(fn):
+            if busy["on"]:
+                lg("Please wait - still working on the last step ...")
+                return
+
+            def wrap():
+                busy["on"] = True
+                try:
+                    fn()
+                except Exception as e:
+                    lg("ERROR: " + str(e))
+                finally:
+                    busy["on"] = False
+            threading.Thread(target=wrap, daemon=True).start()
+
+        def do_find():
+            lg("Searching the Wi-Fi for TVs ...")
+            found = discover_tvs()
+            q2.put(("tvs", found))
+            if not found:
+                lg("No TV found. Is it switched on? Is Windows set to a Private network? "
+                   "(Settings > Network & internet > Wi-Fi > your network > Private)")
+
+        def do_cast(path, idx):
+            if not path or not os.path.exists(path):
+                lg("Choose a video first.")
+                return
+            if idx is None:
+                do_find()
+                time.sleep(0.3)
+                if not tvs:
+                    return
+                idx = 0
+            tv = tvs[idx]
+            lg(f"Sending '{os.path.basename(path)}' to {tv['name']} ...")
+            ok = caster.cast(tv, path, os.path.splitext(os.path.basename(path))[0], lg)
+            if ok:
+                lg("Enjoy! Use Pause / Resume / Stop here. Keep this window open while the TV plays "
+                   "(it is sharing the video).")
+            else:
+                lg("The TV refused all formats. Try Method 2 (developer mode) or a pen drive.")
+
+        def do_adb(path, ip):
+            if not path or not os.path.exists(path):
+                lg("Choose a video first.")
+                return
+            if not ip.strip():
+                lg("Enter the TV's IP address (TV Settings > Network > Status / About), or click 'Find my TV' first.")
+                return
+            adb_copy_and_play(ip, path, lg, lambda fr: q2.put(("prog", fr)), caster)
+
+        find_btn.config(command=lambda: run_bg(do_find))
+        cast_btn.config(command=lambda: run_bg(lambda p=video.get(), s=tvlist.curselection():
+                                               do_cast(p, s[0] if s else None)))
+        adb_btn.config(command=lambda: run_bg(lambda p=video.get(), ip=ipv.get(): do_adb(p, ip)))
+
+        def poll2():
+            try:
+                while True:
+                    kind, val = q2.get_nowait()
+                    if kind == "log":
+                        box.insert("end", val + "\n")
+                        box.see("end")
+                    elif kind == "prog":
+                        pb["value"] = val * 1000
+                    elif kind == "tvs":
+                        tvs[:] = val
+                        tvlist.delete(0, "end")
+                        for t in val:
+                            tvlist.insert("end", f"{t['name']}   ({t['host']})  {t['maker']} {t['model']}".strip())
+                        if val:
+                            tvlist.selection_set(0)
+                            if not ipv.get():
+                                ipv.set(val[0]["host"])
+                            lg(f"Found {len(val)} TV(s).")
+            except queue.Empty:
+                pass
+            win.after(150, poll2)
+
+        def on_close():
+            run_bg(lambda: caster.close())
+            win.withdraw()
+
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        tvw.update(win=win, video=video, ipv=ipv, caster=caster)
+        poll2()
+        run_bg(do_find)                      # start looking for TVs right away
 
     def worker(job_files, opts):
         for k, f in enumerate(job_files):
